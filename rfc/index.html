@@ -55,6 +55,11 @@ body.paused #big,body.paused #toasts,body.paused #combo{opacity:0!important;tran
 .panel h3{margin:18px 0 8px;font-size:20px;color:var(--amb)}
 .panel p{color:#c9c6bf;max-width:70ch;margin:6px 0}
 .row{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:10px 0}
+.netrow{margin:14px 0;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.netrow input{font:inherit;font-size:18px;background:#15181c;color:var(--ink);border:1px solid #333;min-height:44px;padding:4px 10px;width:12em;margin-left:8px}
+.netbox{margin:12px 0;padding:12px;border:1px solid var(--amb);background:#15181c}
+.netlink{font-size:18px;word-break:break-all;color:var(--amb);margin:8px 0;user-select:all}
+.netst{min-height:1.4em;color:var(--amb);font-weight:600}
 .btn{min-height:44px;padding:8px 18px;border:1px solid var(--line);background:var(--steel);font-weight:600;font-size:17px}
 .btn:hover,.btn:focus-visible,.btn.f{border-color:var(--amb);outline:none;background:#262b32}
 .btn.pri{background:var(--red);border-color:var(--red)}
@@ -175,6 +180,7 @@ body:not(.pad) .padonly{display:none}
       <nav class="mlist">
         <button class="mb" data-act="solo">Tek oyuncu <small>yapay zekâya karşı</small></button>
         <button class="mb" data-act="duo">İki oyuncu <small>aynı ekran</small></button>
+        <button class="mb" data-act="online">Online <small>arkadaşınla, link ile</small></button>
         <button class="mb" data-act="inspect">Robotu incele <small>katmanlar</small></button>
         <button class="mb" data-act="pad">DualSense <small>tetik · jiroskop</small></button>
         <button class="mb" data-act="help">Kontroller</button>
@@ -198,6 +204,18 @@ body:not(.pad) .padonly{display:none}
     </div>
   </section>
 
+  <section id="netUI" class="scr">
+    <div class="panel">
+      <h2>Online dövüş</h2>
+      <p>Biri <b>oda kurar</b>, çıkan linki arkadaşına gönderir. Arkadaşın linki açınca dövüş kendiliğinden başlar. Odayı kuran sarı köşe, katılan mavi köşe olur.</p>
+      <div class="netrow"><label>Adın <input id="netName" maxlength="14" placeholder="OYUNCU" autocomplete="off"></label></div>
+      <div class="row"><button class="btn pri" id="netHost">Oda kur</button></div>
+      <div id="netLinkBox" class="netbox" style="display:none"><div>Bu linki arkadaşına gönder:</div><div class="netlink" id="netLink"></div><div class="row"><button class="btn" id="netCopy">Linki kopyala</button><button class="btn" id="netShare">Paylaş</button></div></div>
+      <div class="netrow"><label>Ya da oda kodu <input id="netCode" maxlength="6" placeholder="ABC123" autocomplete="off" style="text-transform:uppercase"></label> <button class="btn" id="netJoin">Katıl</button></div>
+      <p class="netst" id="netSt"></p>
+      <div class="row"><button class="btn" data-act="back">Geri</button></div>
+    </div>
+  </section>
   <section id="joinUI" class="scr">
     <div class="panel">
       <h2>İki oyuncu</h2>
@@ -4990,7 +5008,7 @@ function frame(dt) {
 
 function stepGame(dt) {
   const M = G.M; if (!M) return;
-  if (G.paused) { for (let i = 0; i < 2; i++) G.A[i].update(0, M.f[i], G.R[1 - i], M); return; }
+  if (G.paused && !(window.NET && NET.live)) { for (let i = 0; i < 2; i++) G.A[i].update(0, M.f[i], G.R[1 - i], M); return; }
   if (G.replay) { replayFrame(dt); return; }
   if (!G.demo && !G.replayDone && M.state === 'ko' && M.st > 2.3 && REPLAY.koT >= 0 && SET.replay !== false) { startReplay(); if (G.replay) return; }
   // kamera yönleri (ekrana göre hareket)
@@ -5500,6 +5518,7 @@ function updCamera(dt) {
   const mx = (a.x + b.x) / 2, mz = (a.z + b.z) / 2;
   let ax = b.x - a.x, az = b.z - a.z; const sep = Math.hypot(ax, az) || 1; ax /= sep; az /= sep;
   let px = -az, pz = ax; // P1 solda kalsın
+  if (window.NET && NET.role === 'guest') { px = -px; pz = -pz; } // online misafir: kendi robotu solda
   let dist, h, ly, fov = 40, roll = 0, k = G.mode === 'menu' ? 1.5 : 4.5, bars = 0;
   if (G.mode === 'menu') {
     const t = G.t * 0.12, r = 5.2 + Math.sin(G.t * 0.21) * 0.8;
@@ -5962,6 +5981,203 @@ function bindSettings() {
   bindVal('#sRum', 'rumble', true);
   bindChk('#sGyro', 'gyro'); bindChk('#sGyroInv', 'gyroInvert'); bindVal('#sGyroSens', 'gyroSens', true); bindChk('#sCompat', 'compat');
 }
+
+// ---- 53_net.js ----
+// ---------- ONLINE: PeerJS ile eşten eşe, oda kuran (sarı) yetkili ----------
+// Kuran (host) maçı simüle eder, ~30 Hz anlık durum + olay gönderir. Katılan (guest) her karede kendi girdisini gönderir,
+// arada yerel olarak hareketi sürdürür (vuruş/olay üretmez), gelen durumla düzeltir ve kurucunun olaylarını oynatır.
+var NET = {
+  role: null, peer: null, conn: null, code: '', live: false, applying: false, closing: false,
+  me: '', them: '', rin: null, rpend: null, myIn: null, hin: null, snapQ: [], evq: [], lastSend: 0, seq: 0, rtt: 0,
+  EDGE: ['special', 'jump', 'mash', 'any'],
+  st(t) { const el = $('#netSt'); if (el) el.textContent = t || ''; },
+  name() { const v = ($('#netName').value || '').trim().toUpperCase().slice(0, 14); try { localStorage.setItem('rfc_name', v); } catch (e) { } return v || (this.role === 'host' ? 'SARI' : 'MAVİ'); },
+  newCode() { const A = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'; let s = ''; for (let i = 0; i < 6; i++) s += A[Math.floor(Math.random() * A.length)]; return s; },
+  load() {
+    if (window.Peer) return Promise.resolve();
+    return new Promise((res, rej) => {
+      const s = document.createElement('script'); s.src = 'https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js';
+      s.onload = () => res(); s.onerror = () => rej(new Error('PeerJS yüklenemedi')); document.head.appendChild(s);
+    });
+  },
+  link() { return location.origin + location.pathname + '#' + this.code; },
+  async host() {
+    this.close(true); this.role = 'host'; this.me = this.name(); this.st('Oda hazırlanıyor…');
+    try { await this.load(); } catch (e) { this.st('Bağlantı kütüphanesi yüklenemedi. İnternetini kontrol et.'); return; }
+    const go = () => {
+      this.code = this.newCode();
+      const p = this.peer = new window.Peer('rfc55-' + this.code, { debug: 1 });
+      p.on('open', () => {
+        $('#netLinkBox').style.display = ''; $('#netLink').textContent = this.link();
+        this.st('Oda kodu ' + this.code + ' · arkadaşın bekleniyor…');
+      });
+      p.on('connection', c => { if (this.conn) { c.on('open', () => { c.send({ t: 'full' }); setTimeout(() => c.close(), 300); }); return; } this.bind(c); });
+      p.on('error', e => { if (e.type === 'unavailable-id') { p.destroy(); go(); } else this.st('Hata: ' + (e.type || e.message)); });
+      p.on('disconnected', () => { if (!this.conn && !this.closing) try { p.reconnect(); } catch (e) { } });
+    };
+    go();
+  },
+  async join(code) {
+    code = (code || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (code.length < 4) { this.st('Oda kodunu yaz.'); return; }
+    this.close(true); this.role = 'guest'; this.code = code; this.me = this.name(); this.st('Bağlanıyor…');
+    try { await this.load(); } catch (e) { this.st('Bağlantı kütüphanesi yüklenemedi. İnternetini kontrol et.'); return; }
+    const p = this.peer = new window.Peer({ debug: 1 });
+    p.on('open', () => {
+      const c = p.connect('rfc55-' + code, { reliable: true, serialization: 'json' });
+      this.bind(c);
+      setTimeout(() => { if (!this.conn && this.role === 'guest' && !this.closing) this.st('Bağlanamadı. Linki yeniden aç ya da başka bir ağ (ör. telefondan hotspot) dene.'); }, 15000);
+    });
+    p.on('error', e => this.st(e.type === 'peer-unavailable' ? 'Oda bulunamadı: kod yanlış ya da oda kapandı.' : 'Hata: ' + (e.type || e.message)));
+  },
+  bind(c) {
+    c.on('open', () => {
+      this.conn = c; this.closing = false;
+      c.send({ t: 'hi', n: this.me });
+      this.st('Bağlandı!');
+      this.pingT = setInterval(() => this.send({ t: 'pi', w: performance.now() }), 2000);
+    });
+    c.on('data', d => { try { this.recv(d); } catch (e) { console.error(e); } });
+    c.on('close', () => this.lost('Bağlantı koptu.'));
+    c.on('error', () => this.lost('Bağlantı hatası.'));
+  },
+  send(m) { if (this.conn && this.conn.open) try { this.conn.send(m); } catch (e) { } },
+  recv(d) {
+    if (!d || !d.t) return;
+    switch (d.t) {
+      case 'hi':
+        this.them = String(d.n || '').toUpperCase().slice(0, 14) || (this.role === 'host' ? 'MAVİ' : 'SARI');
+        if (this.role === 'host') setTimeout(() => this.startHost(), 400);
+        break;
+      case 'full': this.st('Bu odada zaten iki kişi var.'); break;
+      case 'start': if (this.role === 'guest') { this.snapQ.length = 0; startMatch([{ kind: 'any', label: this.them }, { kind: 'any', label: this.me }], 'orta'); } break;
+      case 's': if (this.role === 'guest') { this.snapQ.push(d); if (this.snapQ.length > 30) this.snapQ.splice(0, this.snapQ.length - 30); } break;
+      case 'i': if (this.role === 'host') this.takeInput(d.d); break;
+      case 'rq': if (this.role === 'host' && G.M && (G.resultShown || G.M.state === 'over')) act('rematch'); break;
+      case 'pi': this.send({ t: 'po', w: d.w }); break;
+      case 'po': this.rtt = performance.now() - d.w; break;
+      case 'bye': this.lost('Rakip oyundan çıktı.'); break;
+    }
+  },
+  startHost() { if (this.role === 'host' && this.conn) { AUD.init(); startMatch([{ kind: 'any', label: this.me }, { kind: 'any', label: this.them }], 'orta'); } },
+  // startMatch'ten sonra: girdi/YZ yuvalarını online düzene çevir
+  setup() {
+    this.live = true; this.snapQ.length = 0; this.evq.length = 0; this.rin = null; this.rpend = null; this.hin = null;
+    const remote = { think: () => this.remoteInput() }, hostStub = { think: () => Object.assign(LOGIC.blankInput(), this.hin || {}) };
+    if (this.role === 'host') { INPUT.players = [{ kind: 'any' }, null]; G.ai = [null, remote]; this.send({ t: 'start' }); }
+    else { INPUT.players = [null, { kind: 'any' }]; G.ai = [hostStub, null]; }
+    INPUT.resetAim(); updateCtlHint();
+    UI.toast('Online · ' + (this.role === 'host' ? 'sarı köşe sensin' : 'mavi köşe sensin'), this.role === 'host' ? 'r' : 'b', 2200);
+  },
+  strip(r) { const o = Object.assign({}, r, { pressed: {}, special: false, jump: false, cmd: null, slip: 0, mash: false, any: false }); delete o.pauseP; delete o.recalP; return o; },
+  takeInput(d) {
+    if (!d) return;
+    const P = this.rpend || (this.rpend = { pressed: {}, special: false, jump: false, mash: false, any: false, cmd: null, slip: 0 });
+    for (const k in d.pressed || {}) if (d.pressed[k]) P.pressed[k] = true;
+    for (const k of this.EDGE) if (d[k]) P[k] = true;
+    if (d.cmd) P.cmd = d.cmd; if (d.slip) P.slip = d.slip;
+    this.rin = this.strip(d);
+  },
+  remoteInput() {
+    const o = Object.assign(LOGIC.blankInput(), this.rin || {});
+    if (this.rpend) { Object.assign(o, this.rpend, { pressed: Object.assign({}, this.rpend.pressed) }); this.rpend = null; }
+    return o;
+  },
+  fjson(f) { const o = {}; for (const k in f) if (k !== 'opp' && Object.prototype.hasOwnProperty.call(f, k)) o[k] = f[k]; return o; },
+  sendSnap(force) {
+    const now = performance.now(); if (!force && now - this.lastSend < 33) return; this.lastSend = now;
+    const M = G.M; if (!M) return;
+    this.send({ t: 's', q: ++this.seq, f: M.f.map(f => this.fjson(f)), m: { round: M.round, time: M.time, state: M.state, st: M.st, winner: M.winner, method: M.method, T: M.T, hitStop: M.hitStop, cfg: M.cfg }, e: this.evq.splice(0), i0: this.myIn ? this.strip(this.myIn) : null });
+  },
+  applySnaps() {
+    const Q = this.snapQ; if (!Q.length || !G.M) return;
+    const s = Q[Q.length - 1], M = G.M, ev = [];
+    for (const q of Q) if (q.e) ev.push(...q.e); Q.length = 0;
+    Object.assign(M, s.m);
+    s.f.forEach((d, i) => {
+      const f = M.f[i], ox = f.x, oz = f.z, oy = f.yaw;
+      for (const k in d) f[k] = d[k];
+      if (Math.hypot(d.x - ox, d.z - oz) < 0.7) {
+        f.x = ox + (d.x - ox) * 0.5; f.z = oz + (d.z - oz) * 0.5;
+        let dy = (d.yaw - oy) % (Math.PI * 2); if (dy > Math.PI) dy -= Math.PI * 2; if (dy < -Math.PI) dy += Math.PI * 2;
+        f.yaw = oy + dy * 0.5;
+      }
+    });
+    this.hin = s.i0;
+    this.applying = true;
+    try { for (const e of ev) onEvent(e); } finally { this.applying = false; }
+  },
+  lost(msg) {
+    if (this.closing || !this.role) return;
+    const wasLive = this.live;
+    this.close(true);
+    UI.toast(msg, '', 3500);
+    if (wasLive) startDemo(); else this.st(msg);
+  },
+  close(silent) {
+    this.closing = true;
+    if (!silent) this.send({ t: 'bye' });
+    clearInterval(this.pingT);
+    const c = this.conn, p = this.peer;
+    this.conn = null; this.peer = null; this.live = false; this.role = null;
+    setTimeout(() => { try { c && c.close(); } catch (e) { } try { p && p.destroy(); } catch (e) { } this.closing = false; }, silent ? 0 : 250);
+    if (silent) this.closing = false;
+  },
+  open() {
+    try { $('#netName').value = localStorage.getItem('rfc_name') || ''; } catch (e) { }
+    $('#netLinkBox').style.display = this.role === 'host' && this.peer ? '' : 'none';
+    if (!this.role) this.st('');
+    G.back = 'menu'; UI.show('netUI');
+  },
+};
+
+// --- mevcut oyun koduna kancalar (sarmalayıcılar) ---
+startMatch = (f0 => function (players, diff) { f0(players, diff); if (NET.role && NET.conn) NET.setup(); else NET.live = false; })(startMatch);
+startDemo = (f0 => function () { if (NET.live) NET.close(false); return f0.apply(this, arguments); })(startDemo);
+startReplay = (f0 => function () { if (NET.live) { G.replayDone = true; return; } return f0.apply(this, arguments); })(startReplay);
+onEvent = (f0 => function (e) {
+  if (NET.live && !G.demo) {
+    if (NET.role === 'host') NET.evq.push(e);
+    else if (!NET.applying) return;   // misafirin yerel tahmini olay üretmez
+  }
+  return f0(e);
+})(onEvent);
+stepGame = (f0 => function (dt) {
+  if (!NET.live || G.demo) return f0(dt);
+  if (NET.role === 'guest') NET.applySnaps();
+  f0(dt);
+  if (NET.role === 'host') NET.sendSnap();
+})(stepGame);
+INPUT.read = (f0 => function (i, fighter, r, f, dt) {
+  if (!NET.live || G.demo) return f0.call(this, i, fighter, r, f, dt);
+  let x = G.paused ? LOGIC.blankInput() : f0.call(this, i, fighter, r, f, dt);
+  if (NET.role === 'host' && i === 0) NET.myIn = x;
+  if (NET.role === 'guest' && i === 1) { const d = Object.assign({}, x); delete d.pauseP; delete d.recalP; NET.send({ t: 'i', d }); const p = x.pauseP; x = NET.strip(x); x.pauseP = p; }
+  return x;
+})(INPUT.read);
+act0 = (f0 => function (a) {
+  if (a === 'online') { AUD.init(); AUD.ui('ok'); NET.open(); return; }
+  if (NET.live) {
+    if (a === 'pause' && G.paused) return;
+    if (a === 'rematch' && NET.role === 'guest') { AUD.ui('ok'); NET.send({ t: 'rq' }); UI.toast('Rövanş isteği gönderildi', 'b', 1500); return; }
+    if (a === 'quit') { NET.close(false); }
+  }
+  if (a === 'back' && UI.cur === 'netUI') { if (!NET.live) NET.close(false); }
+  const r = f0(a);
+  if (a === 'pause' && NET.live) { const pi = $('#pauseInfo'); if (pi) pi.textContent += ' · Online: oyun durmuyor' + (NET.rtt ? ' · ping ' + Math.round(NET.rtt) + ' ms' : ''); }
+  return r;
+})(act0);
+
+(function netUIBind() {
+  $('#netHost').onclick = () => { AUD.init(); NET.host(); };
+  $('#netJoin').onclick = () => { AUD.init(); NET.join($('#netCode').value); };
+  $('#netCode').addEventListener('keydown', e => { if (e.key === 'Enter') NET.join($('#netCode').value); });
+  $('#netCopy').onclick = () => { const l = NET.link(); (navigator.clipboard ? navigator.clipboard.writeText(l) : Promise.reject()).then(() => UI.toast('Link kopyalandı', '', 1200), () => { const r = document.createRange(); r.selectNodeContents($('#netLink')); const s = getSelection(); s.removeAllRanges(); s.addRange(r); UI.toast('Linki seçtim, kopyala', '', 1500); }); };
+  $('#netShare').onclick = () => { const l = NET.link(); if (navigator.share) navigator.share({ title: 'RFC · robot dövüşü', text: 'Gel kafeste dövüşelim!', url: l }).catch(() => { }); else $('#netCopy').click(); };
+  if (!navigator.share) $('#netShare').style.display = 'none';
+  const m = /^#([A-Za-z0-9]{4,8})$/.exec(location.hash);
+  if (m) setTimeout(() => { NET.open(); $('#netCode').value = m[1].toUpperCase(); NET.join(m[1]); }, 600);
+})();
 
 init();
 </script>
