@@ -6067,6 +6067,8 @@ var NET = {
     if (this.role === 'host') { INPUT.players = [{ kind: 'any' }, null]; G.ai = [null, remote]; this.send({ t: 'start' }); }
     else { INPUT.players = [null, { kind: 'any' }]; G.ai = [hostStub, null]; }
     INPUT.resetAim(); updateCtlHint();
+    const nm = this.role === 'host' ? [this.me, this.them] : [this.them, this.me];
+    UI.buildHUD(nm); UI.big('RAUND 1', 'Sarı: ' + nm[0] + '  ·  Mavi: ' + nm[1], 1800);
     UI.toast('Online · ' + (this.role === 'host' ? 'sarı köşe sensin' : 'mavi köşe sensin'), this.role === 'host' ? 'r' : 'b', 2200);
   },
   strip(r) { const o = Object.assign({}, r, { pressed: {}, special: false, jump: false, cmd: null, slip: 0, mash: false, any: false }); delete o.pauseP; delete o.recalP; return o; },
