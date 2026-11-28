@@ -6131,6 +6131,7 @@ var NET = {
   },
 };
 
+window.NET = NET; window.G_ = () => G;
 // --- mevcut oyun koduna kancalar (sarmalayıcılar) ---
 startMatch = (f0 => function (players, diff) { f0(players, diff); if (NET.role && NET.conn) NET.setup(); else NET.live = false; })(startMatch);
 startDemo = (f0 => function () { if (NET.live) NET.close(false); return f0.apply(this, arguments); })(startDemo);
